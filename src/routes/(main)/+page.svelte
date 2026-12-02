@@ -1,0 +1,646 @@
+<script>
+
+    import { onMount, setContext, untrack } from "svelte";
+    import { browser } from "$app/environment";
+    import { CONTEXT } from "$lib/utils/constants.js";
+
+    import Graph from "graphology";
+    import { GraphView } from "$lib/client/GraphView.js";
+    import { GraphViewModel } from "$lib/client/GraphViewModel.js";
+    import Panel from "$lib/client/components/Panel.svelte";
+    import FilterList from "$lib/client/components/FilterList.svelte";
+
+    /** @type {import('./$types').PageProps} */
+    let { data } = $props();
+
+    let graphViewModel = new GraphViewModel(Graph.from(data.serializedGraph), data.allFacets);
+
+    /** @type {Set<string>} */
+    const allNodes = graphViewModel.getNodeIDSet();
+
+    /**
+     * @typedef Filter
+     * @prop {"work"|"doctrine"|"reference"} type
+     * @prop {string} value
+     */
+
+    /**
+     * @typedef QueryState
+     * @prop {string} queryString
+     * @prop {Filter[]} filters
+     * @prop {{ work: string, doctrine: string, reference: string }} filterModes
+     */
+
+    /**
+     * @type {QueryState}
+     */
+    let queryState = $state({
+        queryString: "",
+        filters: [],
+        filterModes: {
+            work: 'any',
+            doctrine: 'any',
+            reference: 'any'
+        }
+    });
+
+    /**
+     * @typedef GraphViewState
+     * @prop {string|null} currentSelection
+     * @prop {Set<string>} hiddenNodes
+     * @prop {Set<string>} fadedNodes
+     * @prop {boolean} unfadeRelatedNodes
+     * @prop {boolean} showHiddenNeighbors
+     * @prop {Set<string>} revealedNodes
+     * @prop {Set<string>} labelledNodes
+     */
+
+    /**
+     * @type {GraphViewState}
+     */
+    let graphViewState = $state({
+        currentSelection: null,
+        hiddenNodes: new Set(),
+        fadedNodes: new Set(),
+        unfadeRelatedNodes: false,
+        showHiddenNeighbors: false,
+        revealedNodes: new Set(),
+        labelledNodes: new Set()
+    });
+
+    /** Below this number of visible nodes, every visible node shows its label */
+    const MAX_NODES_FOR_ALL_LABELS = 150;
+
+    /** Number of visible nodes, including those revealed by "extra degree" despite a search or filter */
+    let visibleNodeCount = $derived.by(() => {
+        let hidden = graphViewState.hiddenNodes;
+        let revealedAndHidden = 0;
+        for (const id of graphViewState.revealedNodes) {
+            if (hidden.has(id)) revealedAndHidden++;
+        }
+        return allNodes.size - hidden.size + revealedAndHidden;
+    });
+
+    /** Label font size in px: LABEL_SIZE.MAX when zoomed in, down to LABEL_SIZE.MIN when zoomed out */
+    const LABEL_SIZE = { MIN: 10, MAX: 14 };
+
+    /**
+     * Label size for a camera zoom ratio (1 = initial view, smaller = zoomed in)
+     * @param {number} ratio
+     * @return {number}
+     */
+    function labelSizeForZoomRatio(ratio) {
+        const zoomedIn = 0.35;  // at or below this ratio: full size
+        const zoomedOut = 1.2;  // at or above this ratio: minimum size
+        const t = Math.min(1, Math.max(0, (ratio - zoomedIn) / (zoomedOut - zoomedIn)));
+        return Math.round(LABEL_SIZE.MAX - t * (LABEL_SIZE.MAX - LABEL_SIZE.MIN));
+    }
+
+    /** With "extra degree" on a biblical node, label the co-quotations shared by at least this many passages */
+    const CO_QUOTATION_LABEL_MIN_COUNT = 2;
+
+    /** @type {{data: NodeObject, doctrines: string[], neighbors: Set<string>}|null} */
+    let selectedNodeDetails = $derived.by(() => {
+        if (graphViewState.currentSelection === null) {
+            return null;
+        }
+        return graphViewModel.getDetailsFromNodeID(graphViewState.currentSelection);
+    });
+
+    /** Minimum number of shared passages for a co-quotation to be listed in the details panel */
+    const CO_QUOTATION_MIN_COUNT = 2;
+
+    /**
+     * For a selected biblical quotation: the other quotations cited in the same passages,
+     * with the number of passages they share.
+     * @type {{ listed: { id: string, reference: string, count: number }[], onceOnly: number }|null}
+     */
+    let selectedCoQuotations = $derived.by(() => {
+        if (graphViewState.currentSelection === null || selectedNodeDetails?.data.type === "main") {
+            return null;
+        }
+        let all = graphViewModel.getCoQuotationsFromNodeID(graphViewState.currentSelection);
+        return {
+            listed: all.filter(item => item.count >= CO_QUOTATION_MIN_COUNT),
+            onceOnly: all.filter(item => item.count < CO_QUOTATION_MIN_COUNT).length
+        };
+    });
+
+    function generatePanelHeaderWithFilterCount(header, filterType) {
+        let count = queryState.filters.filter(f => filterType === f.type).length;
+        if (count === 0) {
+            return header;
+        }
+
+        return `${header} (${count} selected)`;
+    }
+
+    /**
+     * Clears the current query state
+     */
+    function clearQueryState() {
+        queryState.queryString = '';
+        queryState.filters = [];
+    }
+
+    /**
+     * Clears the current graph view state
+     */
+    function clearGraphViewState() {
+        graphViewState.hiddenNodes.clear();
+        clearFadedViewState();
+        clearHighlightedViewState()
+    }
+
+    /**
+     * Clears state for highlighted nodes
+     */
+    function clearHighlightedViewState() {
+        graphViewState.currentSelection = null;
+    }
+
+    /**
+     * Clears state for faded/"background" nodes
+     */
+    function clearFadedViewState() {
+        graphViewState.fadedNodes.clear();
+    }
+
+    let facets = graphViewModel.getFacets();
+
+    // Global context
+    setContext(CONTEXT.QUERY_STATE, queryState);
+    setContext(CONTEXT.GRAPH_STATE, graphViewState);
+    setContext(CONTEXT.FACETS, facets);
+
+    /** @type {HTMLDivElement} */
+    let container;
+
+    // Keeps the details panel above the search/filter panel, so the two never overlap.
+    // The details panel scrolls when its content is taller than the free space.
+    let windowWidth = $state(0);
+    let windowHeight = $state(0);
+    let searchPanelHeight = $state(0);
+    let detailsTop = $state(0);
+
+    /** @type {HTMLDivElement|undefined} */
+    let detailsPanel = $state();
+
+    $effect(() => {
+        // Re-measure when the selection, the visible checkboxes or the window change
+        graphViewState.currentSelection;
+        graphViewState.hiddenNodes.size;
+        windowHeight;
+        windowWidth;
+
+        if (detailsPanel) {
+            detailsTop = detailsPanel.getBoundingClientRect().top;
+        }
+    });
+
+    /** Max height in px for the details panel on wider screens; null on small screens (CSS handles them) */
+    let detailsMaxHeight = $derived(
+        windowWidth > 486
+            ? Math.max(160, windowHeight - detailsTop - searchPanelHeight - 32)
+            : null
+    );
+
+    /** @type {import('sigma').Sigma} */
+    let sigma;
+
+    /**
+     * Set up sigma container and listeners
+     */
+    onMount( async () => {
+        if (browser) {
+
+            let { Sigma } = await import("sigma");
+
+            // Instantiate sigma.js and render the graphModel
+            sigma = new Sigma(graphViewModel.graph, container, { zIndex: true, allowInvalidContainer: true });
+
+            // Creates and inserts a new layer between graph
+
+            /**
+             * A handler for click events on nodes
+             * @param {SigmaNodeEventPayload} event
+             */
+            function nodeClickedHandler(event) {
+                graphViewState.currentSelection = event.node;
+            }
+
+            /**
+             * Handler for clicks on canvas/stage
+             * @param {SigmaEventPayload} event
+             */
+            function stageClickHandler(event) {
+                graphViewState.currentSelection = null;
+            }
+
+            // Adds handler for node clicks
+            sigma.on('clickNode', nodeClickedHandler);
+
+            // Handler for clicking outside the nodes
+            sigma.on('clickStage', stageClickHandler)
+
+            // Labels slightly smaller when zoomed out, full size when zoomed in
+            const camera = sigma.getCamera();
+            /** @type {number|null} */
+            let currentLabelSize = null;
+            function updateLabelSize() {
+                const size = labelSizeForZoomRatio(camera.getState().ratio);
+                if (size !== currentLabelSize) {
+                    currentLabelSize = size;
+                    sigma.setSetting('labelSize', size);
+                }
+            }
+            camera.on('updated', updateLabelSize);
+            updateLabelSize();
+        }
+    })
+
+    // Effect for text and filter queries
+    $effect(() => {
+        queryState.queryString;
+        queryState.filters.length;
+        queryState.filterModes.work;
+        queryState.filterModes.doctrine;
+        queryState.filterModes.reference;
+        graphViewState.showHiddenNeighbors;
+
+        untrack(() => {
+            let matches = applySearch();
+
+            if (graphViewState.showHiddenNeighbors) {
+                let neighbors = new Set();
+                for (let match of matches) {
+                    graphViewModel.graph.forEachNeighbor(match, (neighbor, attributes) => {
+                        neighbors.add(neighbor);
+                    });
+                }
+                matches = matches.union(neighbors);
+            }
+
+            graphViewState.hiddenNodes = allNodes.difference(matches);
+
+            render();
+        })
+    });
+
+    // Effect for clicking or unclicking a single node
+    $effect(() => {
+        graphViewState.currentSelection;
+        graphViewState.unfadeRelatedNodes;
+
+        untrack(() => {
+            clearFadedViewState();
+            graphViewState.revealedNodes = new Set();
+            graphViewState.labelledNodes = new Set();
+
+            if (graphViewState.currentSelection === null) {
+                render();
+                return;
+            }
+
+            const selection = graphViewState.currentSelection;
+            let shown = new Set();
+            shown.add(selection);
+            let neighbors = new Set();
+
+            // Show immediate neighbors
+            graphViewModel.graph.forEachNeighbor(selection, (neighbor, attributes) => {
+                neighbors.add(neighbor);
+                shown.add(neighbor);
+            });
+
+            // Labels: the selected node and its direct neighbors
+            let labelled = new Set(shown);
+
+            if (graphViewState.unfadeRelatedNodes) {
+                // Show neighbors of depth 2
+                for (let neighbor of neighbors) {
+                    graphViewModel.graph.forEachNeighbor(neighbor, (adjecentNeighbor, attributes) => {
+                        shown.add(adjecentNeighbor);
+                    });
+                }
+
+                // Make the extra degree visible even when a search or filter has hidden those nodes
+                graphViewState.revealedNodes = shown;
+
+                // For a biblical node, label only the verses quoted with it in several passages
+                // (labelling the many one-off co-quotations would make the view unreadable)
+                if (graphViewModel.graph.getNodeAttribute(selection, 'data').type !== "main") {
+                    labelled = new Set([selection]);
+                    for (const item of graphViewModel.getCoQuotationsFromNodeID(selection, CO_QUOTATION_LABEL_MIN_COUNT)) {
+                        labelled.add(item.id);
+                    }
+                }
+            }
+
+            graphViewState.labelledNodes = labelled;
+            graphViewState.fadedNodes = allNodes.difference(shown);
+
+            render();
+        })
+    })
+
+    /**
+     * Searches through the model based on the current state (query string and filters)
+     * @return {Set<string>} - A set of string-based IDs
+     */
+    function applySearch() {
+
+        let { queryString, filters, filterModes } = $state.snapshot(queryState);
+        let results = graphViewModel.search(queryString, filters, filterModes)
+
+        if (graphViewState.currentSelection && !results.resultSet.has(graphViewState.currentSelection)) {
+            graphViewState.currentSelection = null;
+        }
+
+        return results.resultSet;
+    }
+
+    /**
+     * Renders the graph view state
+     */
+    function render() {
+        if (!sigma) {
+            return;
+        }
+
+        // nodeReducer and edgeReducer callback params vary from the documentation. :-(
+
+        const visibleNodeCount = allNodes.size - graphViewState.hiddenNodes.size;
+        const showAllLabels = graphViewState.currentSelection === null && visibleNodeCount <= MAX_NODES_FOR_ALL_LABELS;
+
+        // Applies pre-render formatting for nodes
+        sigma.setSetting('nodeReducer', (id, node) => {
+
+            // Hides irrelevant nodes (based on filter/search), unless revealed by "extra degree"
+            if (graphViewState.hiddenNodes.has(id) && !graphViewState.revealedNodes.has(id)) {
+                return {
+                    ...node,
+                    hidden: true
+                };
+            }
+
+            // Highlights selected node
+            if (graphViewState.currentSelection === id) {
+                return {
+                    ...node,
+                    color: GraphView.COLORS.HIGHLIGHT,
+                    forceLabel: true,
+                    zIndex: 99
+                }
+            }
+
+            // Greys out nodes not in selection and neighbors
+            if (graphViewState.fadedNodes.has(id)) {
+                return {
+                    ...node,
+                    color: GraphView.COLORS.FADE,
+                    label: null,
+                    zIndex: 1
+                }
+            }
+
+            // Labels for the neighborhood of the selected node, or for every node when only a few are visible
+            if (graphViewState.labelledNodes.has(id) || showAllLabels) {
+                return {
+                    ...node,
+                    forceLabel: true,
+                    zIndex: 10
+                };
+            }
+
+            // While a node is selected, only the chosen labels are shown (no automatic labels)
+            if (graphViewState.currentSelection !== null) {
+                return {
+                    ...node,
+                    label: null,
+                    zIndex: 10
+                };
+            }
+
+            // Everything else shown as usual
+            return {
+                ...node,
+                zIndex: 10
+            };
+        });
+
+        // Applies pre-render formatting for edges
+        sigma.setSetting('edgeReducer', (id, edge) => {
+
+            // Show all edges for non-hidden nodes if no node is selected
+            if (graphViewState.currentSelection === null) {
+                return edge;
+            }
+
+            /**
+             * Helper function for edge-node relationships
+             * Returns true if at least one node in the edge is faded (grey)
+             * @param {string} edgeID
+             * @return {boolean}
+             */
+            function edgeHasFadedExtremityNode(edgeID) {
+                let nodes = graphViewModel.graph.extremities(edgeID);
+
+                return (graphViewState.fadedNodes.has(nodes[0]) || graphViewState.fadedNodes.has(nodes[1]));
+            }
+
+            /**
+             * Helper function for edge-node relationships
+             * Returns true if at least one node in the edge is highlighted (grey)
+             * @param {string} edgeID
+             * @return {boolean}
+             */
+            function edgeHasHighlightedExtremityNode(edgeID) {
+                let nodes = graphViewModel.graph.extremities(edgeID);
+
+                return nodes.some(id => id === graphViewState.currentSelection);
+            }
+
+            // Highlights edge if connected to highlighted node
+            if (edgeHasHighlightedExtremityNode(id)) {
+                return {
+                    ...edge,
+                    color: GraphView.COLORS.HIGHLIGHT,
+                    zIndex:99
+                }
+            }
+
+            // Hides edge if connected to one or more faded nodes (remove visual clutter)
+            if (edgeHasFadedExtremityNode(id)) {
+                return {
+                    ...edge,
+                    hidden: true
+                }
+            }
+
+            return {
+                ...edge,
+                color: GraphView.COLORS.HIGHLIGHT,
+                zIndex:99
+            }
+
+
+
+        })
+
+        // Gode eksempler her på brug af reducers til hhv. highlight og mattering
+        // https://github.com/jacomyal/sigma.js/blob/main/packages/storybook/stories/1-core-features/4-use-reducers/index.ts
+
+        sigma.scheduleRender(); // (https://www.sigmajs.org/docs/advanced/lifecycle#manual-rendering-triggers)
+    }
+
+
+</script>
+
+{#snippet info(/** @type {string} */ title, /** @type {string} */ text)}
+    <div>
+        <p class="details-key">{title}</p>
+        <p class="details-value">{text.trim().length > 0 ? text : 'None'}</p>
+    </div>
+{/snippet}
+
+<div id="sigma-container" bind:this={container}></div>
+
+<div id="expand-graph-container">
+    {#if graphViewState.hiddenNodes.size > 0}
+        <div>
+            <input type="checkbox" id="show-hidden-neighbors" bind:checked={graphViewState.showHiddenNeighbors}>
+            <label for="show-hidden-neighbors">Show hidden neighbors</label>
+        </div>
+    {/if}
+    {#if graphViewState.currentSelection}
+        <div>
+            <input type="checkbox" id="show-additional-neighbors" bind:checked={graphViewState.unfadeRelatedNodes}/>
+            <label for="show-additional-neighbors">Show extra degree of neighbors</label>
+        </div>
+    {/if}
+</div>
+
+<svelte:window bind:innerWidth={windowWidth} bind:innerHeight={windowHeight} />
+
+<div
+        id="details-panel"
+        class:hidden={!graphViewState.currentSelection}
+        class="bordered"
+        bind:this={detailsPanel}
+        style:max-height={detailsMaxHeight === null ? null : `${detailsMaxHeight}px`}
+>
+    {#if graphViewState.currentSelection && selectedNodeDetails}
+    <Panel
+            header={selectedNodeDetails.data.reference}
+            isCollapsible={false}
+    >
+        {@render info("Work", selectedNodeDetails.data.work)}
+        {@render info("Reference", selectedNodeDetails.data.reference)}
+        {@render info("ID", graphViewState.currentSelection)}
+        {@render info("Doctrines", selectedNodeDetails.doctrines.join(', '))}
+
+        {#if selectedNodeDetails.data.type === "main"}
+            {@render info("Biblical quotations", Array.from(selectedNodeDetails.neighbors)
+                .sort((a, b) => a.localeCompare(b))
+                .join(', '))}
+        {:else}
+            {@render info("Referencing passages", Array.from(selectedNodeDetails.neighbors)
+                .map(nodeID => graphViewModel.getWorkFromNodeID(nodeID))
+                .sort((a, b) => a.localeCompare(b))
+                .join(', '))}
+
+            {#if selectedCoQuotations}
+                {@render info(
+                    "Most often quoted with (number of shared passages)",
+                    selectedCoQuotations.listed
+                        .map(item => `${item.reference} (${item.count})`)
+                        .join(', ')
+                )}
+                {#if selectedCoQuotations.onceOnly > 0}
+                    <p class="details-value italic">
+                        {selectedCoQuotations.onceOnly} other biblical {selectedCoQuotations.onceOnly === 1 ? 'quotation appears' : 'quotations appear'} together with it in only one passage.
+                    </p>
+                {/if}
+            {/if}
+        {/if}
+
+    </Panel>
+    {/if}
+</div>
+
+<div id="search-filter-panel-container" class="bordered" bind:clientHeight={searchPanelHeight}>
+    <Panel header="Search" isCollapsible={false}>
+        <input class="fill" type="text" bind:value={queryState.queryString} placeholder="Search by work or biblical reference...">
+    </Panel>
+
+    <hr />
+
+    <Panel
+            header={generatePanelHeaderWithFilterCount("Works", "work")}
+            isFilterPanel={true}
+            filterOptions={{
+                filterType: "work",
+                filterModes: ['any']
+            }}
+    >
+        <FilterList
+                facetOptions={facets.works}
+                type="work"
+        />
+    </Panel>
+
+    <hr />
+
+    <Panel
+            header={generatePanelHeaderWithFilterCount("Doctrines", "doctrine")}
+            isFilterPanel={true}
+            filterOptions={{
+                filterType: "doctrine",
+                filterModes: ['all', 'any']
+            }}
+    >
+        <FilterList
+                facetOptions={facets.doctrines}
+                type="doctrine"
+        />
+    </Panel>
+
+    <hr />
+
+    <Panel
+            header={generatePanelHeaderWithFilterCount("Biblical works", "reference")}
+            isFilterPanel={true}
+            filterOptions={{
+                filterType: "reference",
+                filterModes: ['any']
+            }}
+    >
+        <FilterList
+                facetOptions={facets.quotedReferences}
+                type="reference"
+        />
+    </Panel>
+
+</div>
+
+<div id="extra-panel">
+    <p class="italic">
+        Nodes: {visibleNodeCount} (total: {graphViewModel.getMetadataForDataset().totalNodes}).
+    </p>
+    <p>
+        Site developed by <a href="https://chc.au.dk" target="_blank"><br />Center for Humanities Computing</a>
+    </p>
+</div>
+
+<style>
+    #sigma-container {
+        position: absolute;
+        z-index: -1;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        background-color: white;
+    }
+</style>
