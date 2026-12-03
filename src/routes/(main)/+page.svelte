@@ -498,6 +498,26 @@
                 // @ts-ignore
                 window.__origenetPreview = { sigma, graph: graphViewModel.graph, queryState, graphViewState, tryReference, tryDoctrine };
             }
+
+            // Links from other pages (e.g. the glossaries): ?doctrine=…&work=…&book=…&q=…
+            // Unknown values are ignored
+            const params = new URLSearchParams(window.location.search);
+            /** @param {{ key: string }[]} list @param {string} value */
+            const known = (list, value) => list.some(f => f.key === value);
+            /** @param {Filter['type']} type @return {(value: string) => Filter} */
+            const toFilter = (type) => (value) => ({ type, value });
+            const linked = [
+                ...params.getAll('doctrine').filter(v => known(facets.doctrines, v)).map(toFilter('doctrine')),
+                ...params.getAll('work').filter(v => known(facets.works, v)).map(toFilter('work')),
+                ...params.getAll('book').filter(v => known(facets.quotedReferences, v)).map(toFilter('reference'))
+            ];
+            if (linked.length > 0) {
+                queryState.filters = linked;
+            }
+            const linkedQuery = params.get('q');
+            if (linkedQuery) {
+                tryReference(linkedQuery);
+            }
         }
     })
 
